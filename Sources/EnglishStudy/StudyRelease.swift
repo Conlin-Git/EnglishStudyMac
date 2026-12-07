@@ -54,7 +54,7 @@ struct StudyRelease: Decodable {
 
   func archive() throws -> (url: URL, hash: String) {
     guard StudyVersion(versionText) != nil,
-          let asset = assets.first(where: { $0.name == "Shiti-macOS.zip" }),
+          let asset = assets.first(where: { $0.name == "Shiti-macOS-arm64.zip" }),
           let digest = asset.digest, digest.hasPrefix("sha256:") else {
       throw UpdateIssue("发布页尚未提供完整的安装包和校验值。")
     }

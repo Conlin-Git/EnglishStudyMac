@@ -1,3 +1,7 @@
+#if !arch(arm64)
+#error("拾题需要 Apple 芯片（arm64）。")
+#endif
+
 import AppKit
 import SwiftUI
 

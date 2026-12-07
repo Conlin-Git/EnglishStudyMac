@@ -4,7 +4,7 @@ import XCTest
 final class ReleaseTests: XCTestCase {
   private let fixtureDigest = String(repeating: "a", count: 64)
   private func release(_ tag: String, draft: Bool = false, preview: Bool = false,
-                       asset: String = "Shiti-macOS.zip", digest: String? = nil) -> StudyRelease {
+                       asset: String = "Shiti-macOS-arm64.zip", digest: String? = nil) -> StudyRelease {
     StudyRelease(tag_name: tag, draft: draft, prerelease: preview, body: nil,
                  assets: [.init(name: asset, digest: digest ?? "sha256:" + fixtureDigest)])
   }
@@ -27,9 +27,10 @@ final class ReleaseTests: XCTestCase {
 
   func testOnlyOfficialArchiveWithGitHubDigest() throws {
     let archive = try release("v1.7").archive()
-    XCTAssertEqual(archive.url.absoluteString, "https://github.com/Conlin-Git/EnglishStudyMac/releases/download/v1.7/Shiti-macOS.zip")
+    XCTAssertEqual(archive.url.absoluteString, "https://github.com/Conlin-Git/EnglishStudyMac/releases/download/v1.7/Shiti-macOS-arm64.zip")
     XCTAssertEqual(archive.hash, fixtureDigest)
     XCTAssertThrowsError(try release("v1.7", asset: "source.zip").archive())
+    XCTAssertThrowsError(try release("v1.7", asset: "Shiti-macOS.zip").archive())
     XCTAssertThrowsError(try release("v1.7", digest: "sha256:0").archive())
   }
 
