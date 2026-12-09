@@ -153,6 +153,8 @@ struct LearningEditView: View {
     @State private var note = ""
     @State private var message = ""
     @State private var attach = false
+    @State private var preparedAudio: PreparedStudyAsset?
+    @State private var preparingAudio = false
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("校对与订正").font(StudyUI.section)
@@ -180,7 +182,9 @@ struct LearningEditView: View {
                     Text("本次更正依据").font(StudyUI.caption).foregroundStyle(StudyUI.secondary).padding(.bottom, -8)
                     StudyTextInput("本次更正依据", text: $note)
                     if StudyPlanner.isListening(question) {
-                        Button(question.audioFile == nil ? "关联听力音频…" : "更换听力音频…") { attach = true }
+                        Button(preparingAudio ? "正在准备音频…" : question.audioFile == nil ? "关联听力音频…" : "更换听力音频…") {
+                            attach = true
+                        }.disabled(preparingAudio)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -188,18 +192,21 @@ struct LearningEditView: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("保存") { save() }.studyPrimary().keyboardShortcut(.defaultAction)
+                Button("保存") { save() }.studyPrimary().keyboardShortcut(.defaultAction).disabled(preparingAudio)
             }
         }.padding(24).frame(
             minWidth: 420, idealWidth: 540, maxWidth: 620, minHeight: 380, idealHeight: 550, maxHeight: 700
         ).studyTheme()
             .fileImporter(isPresented: $attach, allowedContentTypes: [.audio]) { result in
-                do {
-                    let url = try result.get()
-                    let scope = url.startAccessingSecurityScopedResource()
-                    defer { if scope { url.stopAccessingSecurityScopedResource() } }
-                    question.audioFile = try store.importFile(url)
-                } catch { message = error.localizedDescription }
+                preparingAudio = true
+                Task {
+                    defer { preparingAudio = false }
+                    do {
+                        let asset = try await store.prepareAsset(result.get())
+                        question.audioFile = asset.key
+                        preparedAudio = asset
+                    } catch { message = error.localizedDescription }
+                }
             }
     }
     private func save() {
@@ -220,7 +227,7 @@ struct LearningEditView: View {
                 Date().formatted(date: .abbreviated, time: .shortened) + "　" + details.joined(separator: "；")
                     + (note.isEmpty ? "" : "。依据 " + note))
         }
-        if store.update({ d in
+        if store.update(asset: preparedAudio, { d in
             guard let i = d.questions.firstIndex(where: { $0.id == question.id }) else { return }
             d.questions[i] = question
         }) {

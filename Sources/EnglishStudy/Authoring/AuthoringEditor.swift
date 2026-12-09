@@ -160,6 +160,8 @@ struct DraftEditor: View {
   @State private var message = ""
   @State private var blindOpen = false
   @State private var pickAudio = false
+  @State private var preparedAudio: PreparedStudyAsset?
+  @State private var preparingAudio = false
   let initial: StudyQuestion
   init(draft q: StudyQuestion) {
     initial = q
@@ -203,12 +205,12 @@ struct DraftEditor: View {
       HStack(spacing: 8) {
         Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
         Button(released ? "争议下架" : "退回修订") { save(.withdrawn) }
-          .disabled(AuthoringText.clean(issue).isEmpty)
+          .disabled(preparingAudio || AuthoringText.clean(issue).isEmpty)
         Spacer()
-        Button("保存待审") { save(.draft) }
+        Button("保存待审") { save(.draft) }.disabled(preparingAudio)
         Button("审核并发布") { save(.published) }.studyPrimary()
           .disabled(
-            !checked || !blinded || !findings.isEmpty || AuthoringText.clean(reviewer).isEmpty)
+            preparingAudio || !checked || !blinded || !findings.isEmpty || AuthoringText.clean(reviewer).isEmpty)
       }
     }.padding(24).frame(minWidth: 620, idealWidth: 680, minHeight: 510, idealHeight: 680)
       .studyTheme()
@@ -225,7 +227,7 @@ struct DraftEditor: View {
       .sheet(isPresented: $blindOpen) {
         BlindAnswerSheet(
           passage: question.passageBeforeSubmission, prompt: question.prompt, options: question.options,
-          audio: question.audioFile.map(store.fileURL), writing: QuestionQuality.writing(question)
+          audio: preparedAudio?.file ?? question.audioFile.map(store.fileURL), writing: QuestionQuality.writing(question)
         ) {
           answer, reason, solver, unique in
           let ok =
@@ -246,12 +248,15 @@ struct DraftEditor: View {
         }
       }
       .fileImporter(isPresented: $pickAudio, allowedContentTypes: [.audio]) { result in
-        do {
-          let url = try result.get()
-          let scoped = url.startAccessingSecurityScopedResource()
-          defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-          draft.audioFile = try store.importFile(url)
-        } catch { message = error.localizedDescription }
+        preparingAudio = true
+        Task {
+          defer { preparingAudio = false }
+          do {
+            let asset = try await store.prepareAsset(result.get())
+            draft.audioFile = asset.key
+            preparedAudio = asset
+          } catch { message = error.localizedDescription }
+        }
       }
   }
   private var sourceFields: some View {
@@ -308,7 +313,9 @@ struct DraftEditor: View {
         StudyTextInput("选项分行填写，按 A 至 G 排列。填空题可留空。", text: $optionLines, axis: .vertical).lineLimit(3...8)
       }
       if QuestionQuality.listening(question) {
-        Button(draft.audioFile == nil ? "关联听力音频…" : "更换听力音频…") { pickAudio = true }
+        Button(preparingAudio ? "正在准备音频…" : draft.audioFile == nil ? "关联听力音频…" : "更换听力音频…") {
+          pickAudio = true
+        }.disabled(preparingAudio)
       }
     }
   }
@@ -418,7 +425,9 @@ struct DraftEditor: View {
         q.blindAnswer = nil
         q.authorReview = "待人工复核"
       }
-      if store.update({ AuthoredQuestionChanges.save(q, in: &$0) }) {
+      let attachment = preparedAudio?.key == q.audioFile ? preparedAudio : nil
+      if store.update(asset: attachment, { AuthoredQuestionChanges.save(q, in: &$0) }) {
+        preparedAudio = nil
         if close {
           dismiss()
         } else {

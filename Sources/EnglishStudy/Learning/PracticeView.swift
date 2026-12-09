@@ -356,12 +356,24 @@ struct PracticeView: View {
                                             .foregroundStyle(StudyUI.secondary)
                                         }
                                         Spacer()
-                                        Text("可回录 " + String(remaining.count) + " / " + String(sheet.entries.count))
-                                            .help("已回录、已修订、待复核及旧版印有听力原文的题目会跳过。")
-                                        Button("回录") {
-                                            showShelf = false
-                                            begin(remaining, paper: sheet.id)
-                                        }.disabled(remaining.isEmpty)
+                                        if sheet.pendingPrint == true {
+                                            Text("待确认打印").foregroundStyle(StudyUI.secondary)
+                                            Button("确认已打印") {
+                                                do { try store.confirmPaperPrint(sheet.id) }
+                                                catch { store.notice = error.localizedDescription }
+                                            }
+                                            Button("丢弃") {
+                                                do { try store.discardPendingPrint(sheet.id) }
+                                                catch { store.notice = error.localizedDescription }
+                                            }
+                                        } else {
+                                            Text("可回录 " + String(remaining.count) + " / " + String(sheet.entries.count))
+                                                .help("已回录、已修订、待复核及旧版印有听力原文的题目会跳过。")
+                                            Button("回录") {
+                                                showShelf = false
+                                                begin(remaining, paper: sheet.id)
+                                            }.disabled(remaining.isEmpty)
+                                        }
                                     }
                                     ForEach(sheet.audioTracks(for: remaining)) { track in
                                         HStack {
@@ -501,20 +513,32 @@ struct PracticeView: View {
             return
         }
         var saved: Attempt?
-        let ok = store.update { data in
-            if uncued {
-                saved = UncuedCheck.submit(item, viewID: presentation, response: response, guessed: guessed, in: &data)
+        if !uncued && paper == nil {
+            do {
+                saved = try store.recordScreenAttempt(
+                    item, response: response, hinted: hinted, guessed: guessed,
+                    manualCorrect: manual, presentationID: presentation)
+            } catch {
+                store.notice = error.localizedDescription
                 return
             }
-            saved = StudyPlanner.record(
-                item, response: response, hinted: hinted, guessed: guessed, manualCorrect: manual,
-                onPaper: paper != nil, into: &data, confirmedPaperQuestion: confirmedPaperQuestion,
-                presentationID: presentation, sheetID: paper)
+        } else {
+            let ok = store.update { data in
+                if uncued {
+                    saved = UncuedCheck.submit(item, viewID: presentation, response: response, guessed: guessed, in: &data)
+                } else {
+                    saved = StudyPlanner.record(
+                        item, response: response, hinted: hinted, guessed: guessed, manualCorrect: manual,
+                        onPaper: true, into: &data, confirmedPaperQuestion: confirmedPaperQuestion,
+                        presentationID: presentation, sheetID: paper)
+                }
+            }
+            guard ok else { return }
         }
-        if ok, let saved {
+        if let saved {
             feedback = saved
             grading = false
-        } else if ok {
+        } else {
             localMessage = "此题已在今天作答，或原卷校对状态已变更。请返回今日安排重新组题。"
         }
     }
@@ -532,15 +556,11 @@ struct PracticeView: View {
             localMessage = "无法生成练习打印稿。"
             return
         }
-        guard let op = doc.printOperation(for: .shared, scalingMode: .pageScaleToFit, autoRotate: true), op.run() else {
+        guard let op = doc.printOperation(for: .shared, scalingMode: .pageScaleToFit, autoRotate: true) else {
             return
         }
-        _ = store.update { data in
-            for item in items where !data.questions.contains(where: { $0.id == item.id }) {
-                data.questions.append(item.question)
-            }
-            data.paperSheets.append(sheet)
-        }
+        do { try store.printPaperSheet(sheet, items: items) { op.run() } }
+        catch { localMessage = error.localizedDescription }
     }
 }
 

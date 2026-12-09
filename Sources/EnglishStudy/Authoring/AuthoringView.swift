@@ -240,6 +240,8 @@ private struct SourceEditor: View {
   @State private var attachment: URL?
   @State private var skillsText = ""
   @State private var error = ""
+  @State private var saveTask: Task<Void, Never>?
+  private var saving: Bool { saveTask != nil }
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
       Text("真题来源").font(StudyUI.title)
@@ -259,7 +261,7 @@ private struct SourceEditor: View {
               let panel = NSOpenPanel()
               panel.allowedContentTypes = [.pdf, .image]
               if panel.runModal() == .OK { attachment = panel.url }
-            }
+            }.disabled(saving)
             Text(attachment?.lastPathComponent ?? (source.file == nil ? "可选附件" : "已保存本地附件"))
               .font(StudyUI.caption).foregroundStyle(StudyUI.secondary)
           }
@@ -269,10 +271,12 @@ private struct SourceEditor: View {
       HStack(spacing: 8) {
         Spacer()
         Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-        Button("保存来源") { save() }.studyPrimary().keyboardShortcut(.defaultAction)
+        Button(saving ? "正在准备附件…" : "保存来源") { save() }
+          .studyPrimary().keyboardShortcut(.defaultAction).disabled(saving)
       }
     }.padding(24).frame(width: 590, height: 520).studyTheme()
       .onAppear { skillsText = source.skills.joined(separator: "、") }
+      .onDisappear { saveTask?.cancel() }
   }
   private func save() {
     source.title = AuthoringText.clean(source.title)
@@ -293,22 +297,33 @@ private struct SourceEditor: View {
       error = "请添加网页来源或本地附件。"
       return
     }
-    do {
-      if let attachment { source.file = try store.importFile(attachment) }
-      source.skills = skillsText.components(separatedBy: CharacterSet(charactersIn: "，,、")).map(
-        AuthoringText.clean
-      ).filter { !$0.isEmpty }
-      let s = source
-      if store.update({ data in
-        if let i = data.sources.firstIndex(where: { $0.id == s.id }) {
-          data.sources[i] = s
-        } else {
-          data.sources.append(s)
+    var s = source
+    s.skills = skillsText.components(separatedBy: CharacterSet(charactersIn: "，,、")).map(
+      AuthoringText.clean
+    ).filter { !$0.isEmpty }
+    saveTask = Task { [attachment] in
+      defer { saveTask = nil }
+      do {
+        var asset: PreparedStudyAsset?
+        if let attachment {
+          let prepared = try await store.prepareAsset(attachment)
+          s.file = prepared.key
+          asset = prepared
         }
-      }) {
-        dismiss()
+        guard !Task.isCancelled else { return }
+        if store.update(asset: asset, { data in
+          if let i = data.sources.firstIndex(where: { $0.id == s.id }) {
+            data.sources[i] = s
+          } else {
+            data.sources.append(s)
+          }
+        }) {
+          dismiss()
+        }
+      } catch {
+        if !Task.isCancelled { self.error = error.localizedDescription }
       }
-    } catch { self.error = error.localizedDescription }
+    }
   }
 }
 

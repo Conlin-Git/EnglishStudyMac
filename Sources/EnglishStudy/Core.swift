@@ -98,12 +98,19 @@ extension StudyData {
     mutating func refreshOpenAnswerEvidence() {
         let byID = Dictionary(uniqueKeysWithValues:questions.map { ($0.id,$0) })
         for i in attempts.indices {
-            let a = attempts[i]
-            guard let q = byID[a.questionID], q.options.isEmpty, !StudyPlanner.isWriting(q),
-                  q.correctedAt <= a.date, !a.response.isEmpty, !q.answer.isEmpty else { continue }
-            let accepted = q.accepts(a.response)
-            if a.correct != accepted { attempts[i].correct = accepted }
+            let resolved = attempts[i].resolvingOpenAnswer(with: byID[attempts[i].questionID])
+            if attempts[i].correct != resolved.correct { attempts[i] = resolved }
         }
+    }
+}
+
+extension Attempt {
+    func resolvingOpenAnswer(with question: StudyQuestion?) -> Attempt {
+        guard let q = question, q.options.isEmpty, !StudyPlanner.isWriting(q),
+              q.correctedAt <= date, !response.isEmpty, !q.answer.isEmpty else { return self }
+        var resolved = self
+        resolved.correct = q.accepts(response)
+        return resolved
     }
 }
 
@@ -144,6 +151,8 @@ struct PracticeSheet: Codable, Identifiable, Equatable {
     var created = Date()
     var entries: [PaperEntry] = []
     var omitsListeningTranscript: Bool?
+    // Older libraries omit this field. Those sheets were only saved after printing.
+    var pendingPrint: Bool?
 }
 struct PaperEntry: Codable, Equatable {
     var parentID: UUID

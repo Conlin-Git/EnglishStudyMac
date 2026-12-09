@@ -302,6 +302,27 @@ enum StudyPlanner {
         manualCorrect: Bool?, onPaper: Bool, into data: inout StudyData, now: Date = Date(),
         confirmedPaperQuestion: UUID? = nil, presentationID: UUID? = nil, sheetID: UUID? = nil
     ) -> Attempt? {
+        guard let response = prepareAttempt(
+            item, response: response, hinted: hinted, guessed: guessed, manualCorrect: manualCorrect,
+            onPaper: onPaper, in: data, now: now, confirmedPaperQuestion: confirmedPaperQuestion,
+            presentationID: presentationID, sheetID: sheetID,
+            alreadyAnswered: { questionID, parentID in
+                data.attempts.contains {
+                    $0.questionID == questionID && $0.parentID == parentID
+                        && calendar.isDate($0.date, inSameDayAs: now)
+                }
+            }
+        ) else { return nil }
+        if let question = response.newQuestion { data.questions.append(question) }
+        data.attempts.append(response.attempt)
+        return response.attempt
+    }
+
+    static func prepareAttempt(
+        _ item: PlannedExercise, response: String, hinted: Bool, guessed: Bool, manualCorrect: Bool?,
+        onPaper: Bool, in data: StudyData, now: Date, confirmedPaperQuestion: UUID? = nil,
+        presentationID: UUID?, sheetID: UUID? = nil, alreadyAnswered: (UUID, UUID) -> Bool
+    ) -> (attempt: Attempt, newQuestion: StudyQuestion?)? {
         guard item.canSubmit(confirmedPaperQuestion:confirmedPaperQuestion),
             available(item, in: data), let root = data.questions.first(where: { $0.id == item.root.id }) else {
             return nil
@@ -312,20 +333,13 @@ enum StudyPlanner {
                   printable.canSubmit(confirmedPaperQuestion: confirmedPaperQuestion)
             else { return nil }
         }
-        var q = data.questions.first { $0.id == item.id } ?? item.question
+        let stored = data.questions.first { $0.id == item.id }
+        var q = stored ?? item.question
         guard canUse(q, data: data), !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return nil
         }
-        guard
-            !data.attempts.contains(where: {
-                $0.questionID == q.id && $0.parentID == root.id && calendar.isDate($0.date, inSameDayAs: now)
-            })
-        else { return nil }
-        if isWriting(q) && manualCorrect == nil { return nil }
-        if !data.questions.contains(where: { $0.id == q.id }) {
-            q.correctedAt = now
-            data.questions.append(q)
-        }
+        guard !alreadyAnswered(q.id, root.id), !isWriting(q) || manualCorrect != nil else { return nil }
+        if stored == nil { q.correctedAt = now }
         var a = Attempt(questionID: q.id, parentID: root.id)
         a.date = now
         a.practiceViewID = presentationID
@@ -340,7 +354,6 @@ enum StudyPlanner {
         a.materialID = material(of: q)
         a.isTransfer = q.id != root.id
         a.mode = onPaper ? "纸上" : "客户端"
-        data.attempts.append(a)
-        return a
+        return (a, stored == nil ? q : nil)
     }
 }

@@ -242,19 +242,25 @@ struct IntakeView: View {
       var additions: [UUID] = []
       var failed: [String] = []
       var duplicates = 0
-      for url in urls {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+      for (offset, url) in urls.enumerated() {
+        notice = "正在准备附件 \(offset + 1) / \(urls.count)…"
         do {
           let isAudio = role == "听力"
-          let type =
-            (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType
-            ?? UTType(filenameExtension: url.pathExtension)
-          guard !isAudio || type?.conforms(to: .audio) == true else {
-            throw IntakeFailure.message("请选择音频文件。")
+          let (asset, count) = try await Task.detached(priority: .userInitiated) { [root = store.root] in
+            let asset = try PreparedStudyAsset(copying: url, into: root)
+            if isAudio {
+              let type = (try? asset.file.resourceValues(forKeys: [.contentTypeKey]))?.contentType
+                ?? UTType(filenameExtension: url.pathExtension)
+              guard type?.conforms(to: .audio) == true else {
+                throw IntakeFailure.message("请选择音频文件。")
+              }
+            }
+            return (asset, isAudio ? 1 : try IntakeReader.count(asset.file))
+          }.value
+          guard store.data.exams.contains(where: { $0.id == exam.id }) else {
+            throw IntakeFailure.message("这批试卷已不存在，请重新选择。")
           }
-          let count = isAudio ? 1 : try IntakeReader.count(url)
-          let relative = try store.importFile(url)
+          let relative = asset.key
           var next =
             (store.data.pages.filter { $0.examID == exam.id && $0.role == role }.map(\.order).max()
               ?? -1) + 1
@@ -273,12 +279,10 @@ struct IntakeView: View {
                 state: isAudio ? "已导入" : "待识别"))
             next += 1
           }
-          if !new.isEmpty {
-            guard store.update({ $0.pages.append(contentsOf: new) }) else {
-              throw IntakeFailure.message("资料库写入失败。")
-            }
-            additions += new.map(\.id)
+          guard store.update(asset: asset, { $0.pages.append(contentsOf: new) }) else {
+            throw IntakeFailure.message("资料库写入失败。")
           }
+          additions += new.map(\.id)
         } catch { failed.append("\(url.lastPathComponent)：\(error.localizedDescription)") }
       }
       if role != "听力" { for id in additions { await IntakeJobs.recognize(id, store: store) } }

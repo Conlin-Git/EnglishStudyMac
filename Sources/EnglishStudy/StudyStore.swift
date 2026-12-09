@@ -1,7 +1,6 @@
 import Foundation
 import Darwin
 import Combine
-import CryptoKit
 import CSQLite
 
 enum StudyError: LocalizedError {
@@ -24,6 +23,7 @@ private final class StudyDatabase {
         }
         sqlite3_busy_timeout(connection, 4000)
         try execute("CREATE TABLE IF NOT EXISTS records (collection TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL, body BLOB NOT NULL, PRIMARY KEY(collection,id))")
+        try execute("CREATE INDEX IF NOT EXISTS records_collection_position ON records(collection, position)")
         try execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
     }
     deinit { sqlite3_close(connection) }
@@ -50,13 +50,14 @@ private final class StudyDatabase {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, name, -1, transient)
         var result: [T] = []
+        let decoder = JSONDecoder()
         while true {
             switch sqlite3_step(stmt) {
             case SQLITE_DONE: return result
             case SQLITE_ROW:
                 guard let ptr = sqlite3_column_blob(stmt, 0) else { throw StudyError.message("数据库记录为空") }
                 let body = Data(bytes: ptr, count: Int(sqlite3_column_bytes(stmt, 0)))
-                result.append(try JSONDecoder().decode(T.self, from: body))
+                result.append(try decoder.decode(T.self, from: body))
             default: throw StudyError.message(message)
             }
         }
@@ -81,40 +82,90 @@ private final class StudyDatabase {
         for (position,row) in rows.enumerated() {
             if let old = positions[row.id], old == position, previous[old] == row { continue }
             sqlite3_reset(stmt)
-            sqlite3_bind_text(stmt, 1, name, -1, transient)
-            sqlite3_bind_text(stmt, 2, row.id.uuidString, -1, transient)
-            sqlite3_bind_int64(stmt, 3, Int64(position))
-            let body = try JSONEncoder().encode(row)
-            _ = body.withUnsafeBytes { sqlite3_bind_blob(stmt, 4, $0.baseAddress, Int32(body.count), transient) }
-            guard sqlite3_step(stmt) == SQLITE_DONE else { throw StudyError.message(message) }
+            try write(row, collection: name, at: position, using: stmt)
         }
     }
-    func save(_ data: StudyData, previous: StudyData, expected: Int, installAssets: () throws -> Void = {}) throws {
-        try execute("BEGIN IMMEDIATE")
-        do {
-            guard try revision() == expected else { throw StudyError.message("另一窗口已更新题库。请重新打开应用后重试。") }
+
+    private func write<T: Encodable & Identifiable>(
+        _ row: T, collection: String, at position: Int, using stmt: OpaquePointer
+    ) throws where T.ID == UUID {
+        sqlite3_bind_text(stmt, 1, collection, -1, transient)
+        sqlite3_bind_text(stmt, 2, row.id.uuidString, -1, transient)
+        sqlite3_bind_int64(stmt, 3, Int64(position))
+        let body = try JSONEncoder().encode(row)
+        _ = body.withUnsafeBytes { sqlite3_bind_blob(stmt, 4, $0.baseAddress, Int32(body.count), transient) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw StudyError.message(message) }
+    }
+
+    func append(_ attempt: Attempt, at position: Int, expected: Int) throws {
+        try transaction(expected: expected) {
+            let stmt = try prepare("INSERT INTO records(collection,id,position,body) VALUES(?,?,?,?)")
+            defer { sqlite3_finalize(stmt) }
+            try write(attempt, collection: "attempts", at: position, using: stmt)
+        }
+    }
+
+    func save(
+        _ data: StudyData, previous: StudyData, expected: Int,
+        installAssets: () throws -> Void = {}, rollbackAssets: () throws -> Void = {}
+    ) throws {
+        try transaction(expected: expected, rollbackAssets: rollbackAssets) {
             try sync("exams",data.exams,previous:previous.exams)
             try sync("pages",data.pages,previous:previous.pages)
             try sync("questions",data.questions,previous:previous.questions)
             try sync("attempts",data.attempts,previous:previous.attempts)
             try sync("sources",data.sources,previous:previous.sources)
             try sync("paperSheets",data.paperSheets,previous:previous.paperSheets)
-            try execute("INSERT OR REPLACE INTO meta(key,value) VALUES('revision',\(expected + 1))")
             try installAssets()
+        }
+    }
+
+    private func transaction(
+        expected: Int, rollbackAssets: () throws -> Void = {}, changes: () throws -> Void
+    ) throws {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            guard try revision() == expected else { throw StudyError.message("另一窗口已更新题库。请重新打开应用后重试。") }
+            try changes()
+            try execute("INSERT OR REPLACE INTO meta(key,value) VALUES('revision',\(expected + 1))")
             try execute("COMMIT")
         } catch {
-            try? execute("ROLLBACK")
+            defer { try? execute("ROLLBACK") }
+            try rollbackAssets()
             throw error
         }
     }
 }
 
 @MainActor final class StudyStore: ObservableObject {
-    @Published private(set) var data = StudyData()
+    private(set) var data = StudyData()
     @Published var notice: String?
-    private(set) var learningData = StudyData()
+    var learningData: StudyData {
+        var snapshot = evidence
+        snapshot.attempts = projectedAttempts ?? data.attempts
+        return snapshot
+    }
     private(set) var coverageCounts = CoverageCounts()
     private var reports = [UUID: ExamCoverage]()
+    private var evidence = StudyData()
+    private var projectedAttempts: [Attempt]?
+    private var blockedQuestionIDs = Set<UUID>()
+    private var answeredDays = Set<AttemptDay>()
+
+    private struct AttemptDay: Hashable {
+        let questionID: UUID
+        let parentID: UUID
+        let day: Date
+
+        init(questionID: UUID, parentID: UUID, date: Date) {
+            self.questionID = questionID
+            self.parentID = parentID
+            day = StudyPlanner.calendar.startOfDay(for: date)
+        }
+        init(_ attempt: Attempt) {
+            self.init(questionID: attempt.questionID, parentID: attempt.parentID, date: attempt.date)
+        }
+    }
 
     let root: URL
     private let db: StudyDatabase
@@ -133,6 +184,7 @@ private final class StudyDatabase {
             revision = 1
         }
         refreshEvidence(from: StudyData(), to: data)
+        answeredDays = Set(data.attempts.map(AttemptDay.init))
     }
 
     func commit(_ next: StudyData) throws {
@@ -140,11 +192,91 @@ private final class StudyDatabase {
         try persist(next)
     }
 
-    private func persist(_ next: StudyData, installAssets: () throws -> Void = {}) throws {
-        try db.save(next, previous: data, expected: revision, installAssets: installAssets)
+    private func persist(
+        _ next: StudyData, installAssets: () throws -> Void = {}, rollbackAssets: () throws -> Void = {}
+    ) throws {
+        try db.save(next, previous: data, expected: revision, installAssets: installAssets, rollbackAssets: rollbackAssets)
+        objectWillChange.send()
         revision += 1
         refreshEvidence(from: data, to: next)
+        if data.attempts != next.attempts { answeredDays = Set(next.attempts.map(AttemptDay.init)) }
         data = next
+    }
+
+    func recordScreenAttempt(
+        _ item: PlannedExercise, response: String, hinted: Bool, guessed: Bool,
+        manualCorrect: Bool?, presentationID: UUID?, now: Date = Date()
+    ) throws -> Attempt? {
+        guard StudyPlanner.available(item, in: evidence),
+              let draft = StudyPlanner.prepareAttempt(
+                item, response: response, hinted: hinted, guessed: guessed, manualCorrect: manualCorrect,
+                onPaper: false, in: data, now: now, presentationID: presentationID,
+                alreadyAnswered: { questionID, parentID in
+                    answeredDays.contains(AttemptDay(questionID: questionID, parentID: parentID, date: now))
+                })
+        else { return nil }
+        let attempt = draft.attempt
+        if let question = draft.newQuestion {
+            var next = data
+            next.questions.append(question)
+            next.attempts.append(attempt)
+            try commit(next)
+            return attempt
+        }
+        try db.append(attempt, at: data.attempts.count, expected: revision)
+        objectWillChange.send()
+        revision += 1
+        answeredDays.insert(AttemptDay(attempt))
+        appendEvidence(for: attempt)
+        data.attempts.append(attempt)
+        return attempt
+    }
+
+    private func appendEvidence(for attempt: Attempt) {
+        if blockedQuestionIDs.contains(attempt.parentID) || blockedQuestionIDs.contains(attempt.questionID) {
+            if projectedAttempts == nil { projectedAttempts = data.attempts }
+            evidence.excludedExposureAttempts.append(attempt)
+            return
+        }
+        let resolved = attempt.resolvingOpenAnswer(with: evidence.questions.first { $0.id == attempt.questionID })
+        if resolved != attempt && projectedAttempts == nil { projectedAttempts = data.attempts }
+        projectedAttempts?.append(resolved)
+    }
+
+    func printPaperSheet(_ sheet: PracticeSheet, items: [PlannedExercise], run: () -> Bool) throws {
+        var next = data
+        var pending = sheet
+        pending.pendingPrint = true
+        for item in items where !next.questions.contains(where: { $0.id == item.id }) {
+            next.questions.append(item.question)
+        }
+        next.paperSheets.append(pending)
+        try commit(next)
+        if run() {
+            do { try confirmPaperPrint(sheet.id) }
+            catch {
+                throw StudyError.message(
+                    "已提交打印。练习单 \(sheet.id.uuidString.prefix(6)) 已保存为待确认。重新打开题库后，可在「纸上练习单」确认已打印并回录。")
+            }
+        } else {
+            do { try discardPendingPrint(sheet.id) }
+            catch {
+                throw StudyError.message("打印未完成。可在「纸上练习单」删除待确认的练习单。")
+            }
+        }
+    }
+
+    func confirmPaperPrint(_ id: UUID) throws {
+        guard let index = data.paperSheets.firstIndex(where: { $0.id == id && $0.pendingPrint == true }) else { return }
+        var next = data
+        next.paperSheets[index].pendingPrint = nil
+        try commit(next)
+    }
+
+    func discardPendingPrint(_ id: UUID) throws {
+        var next = data
+        next.paperSheets.removeAll { $0.id == id && $0.pendingPrint == true }
+        if next.paperSheets.count != data.paperSheets.count { try commit(next) }
     }
 
     /// Recompute changed exam ledgers only. Practice attempts cannot change OCR or a paper's coverage.
@@ -173,6 +305,7 @@ private final class StudyDatabase {
             }
         }
         coverageCounts = counts
+        blockedQuestionIDs = blocked
         var evidence = next
         if !blocked.isEmpty {
             for i in evidence.questions.indices {
@@ -192,10 +325,12 @@ private final class StudyDatabase {
                 || !fm.isReadableFile(atPath: url.path)
         }
         evidence.refreshOpenAnswerEvidence()
-        learningData = evidence
+        projectedAttempts = evidence.attempts == next.attempts ? nil : evidence.attempts
+        evidence.attempts = []
+        self.evidence = evidence
     }
 
-    @discardableResult func update(_ change: (inout StudyData) -> Void) -> Bool {
+    @discardableResult func update(asset: PreparedStudyAsset? = nil, _ change: (inout StudyData) -> Void) -> Bool {
         do {
             var next = data
             change(&next)
@@ -217,47 +352,38 @@ private final class StudyDatabase {
                     }
                 }
             }
-            if next != data { try commit(next) }
+            if let asset, Self.assets(next).contains(asset.key) {
+                if next == data && asset.matchesVerifiedFile(at: fileURL(asset.key)) { return true }
+                try ExamScore.checkAttendanceChange(from: data, to: next)
+                var installation: PreparedStudyAsset.Installation?
+                try persist(next) {
+                    installation = try asset.install(at: fileURL(asset.key), root: root)
+                } rollbackAssets: {
+                    try installation?.rollback()
+                }
+                installation?.commit()
+            } else if next != data {
+                try commit(next)
+            }
             return true
         } catch { notice = error.localizedDescription; return false }
     }
 
-    private static func safeComponent(_ file: String) -> Bool {
-        !file.isEmpty && file != "." && file != ".." && !file.contains("/") && !file.contains("\0")
-    }
     func fileURL(_ relative: String) -> URL {
-        root.appendingPathComponent("Assets").appendingPathComponent(Self.safeComponent(relative) ? relative : ".invalid")
+        root.appendingPathComponent("Assets").appendingPathComponent(StudyAssets.safeComponent(relative) ? relative : ".invalid")
     }
-    private func digest(_ url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hash = SHA256()
-        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty { hash.update(data: chunk) }
-        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+
+    func prepareAsset(_ url: URL) async throws -> PreparedStudyAsset {
+        try await Task.detached(priority: .userInitiated) { [root] in
+            try PreparedStudyAsset(copying: url, into: root)
+        }.value
     }
-    private func install(_ staged: URL, at target: URL) throws {
-        guard Darwin.rename(staged.path, target.path) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-    }
-    private func hasIndependentAsset(_ url: URL, digest expected: String) -> Bool {
-        guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-              info.isRegularFile == true, info.isSymbolicLink != true else { return false }
-        return (try? digest(url)) == expected
-    }
+
+    // Used by synchronous demo fixture construction. Picked files use prepareAsset followed by update(asset:).
     func importFile(_ url: URL) throws -> String {
-        let content = try digest(url)
-        let ext = url.pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        let key = ext.isEmpty ? content : content + "." + String(ext.prefix(12))
-        let dest = fileURL(key)
-        if !hasIndependentAsset(dest, digest: content) {
-            let staging = dest.deletingLastPathComponent().appendingPathComponent(".tmp-" + UUID().uuidString)
-            defer { try? fm.removeItem(at: staging) }
-            try fm.copyItem(at: url.resolvingSymlinksInPath(), to: staging)
-            guard try digest(staging) == content else { throw StudyError.message("附件在导入时发生变化，请重试。") }
-            try install(staging, at: dest)
-        }
-        return key
+        let asset = try PreparedStudyAsset(copying: url, into: root)
+        try asset.install(at: fileURL(asset.key), root: root)?.commit()
+        return asset.key
     }
 
     private struct Archive: Codable {
@@ -265,40 +391,67 @@ private final class StudyDatabase {
         var data: StudyData
         var hashes: [String:String]
     }
-    private func assets(_ d: StudyData) -> Set<String> {
+    private nonisolated static func assets(_ d: StudyData) -> Set<String> {
         Set(d.pages.map(\.file) + d.questions.compactMap(\.audioFile) + d.sources.compactMap(\.file))
     }
     func backup(to destination: URL) throws {
-        guard !fm.fileExists(atPath: destination.path) else { throw StudyError.message("同名备份已存在，请选择其他名称。") }
-        func verifyRevision() throws {
-            guard try db.revision() == revision else {
-                throw StudyError.message("其他窗口已更新题库，请重新打开后备份。")
-            }
-        }
-        try verifyRevision()
-        let staging = destination.deletingLastPathComponent().appendingPathComponent(".study-" + UUID().uuidString)
+        let expected = revision
+        try verifyBackupRevision(expected)
+        let staging = Self.backupStaging(for: destination)
         defer { try? fm.removeItem(at: staging) }
+        try Self.writeBackup(data, assets: root.appendingPathComponent("Assets"), to: staging)
+        try finishBackup(staging, to: destination, expected: expected)
+    }
+
+    func backupInBackground(to destination: URL) async throws {
+        let expected = revision
+        try verifyBackupRevision(expected)
+        let staging = Self.backupStaging(for: destination)
+        defer { try? fm.removeItem(at: staging) }
+        try await Task.detached(priority: .userInitiated) { [data, root] in
+            try Self.writeBackup(data, assets: root.appendingPathComponent("Assets"), to: staging)
+        }.value
+        try Task.checkCancellation()
+        try finishBackup(staging, to: destination, expected: expected)
+    }
+
+    private func verifyBackupRevision(_ expected: Int) throws {
+        guard try db.revision() == expected else {
+            throw StudyError.message("题库在备份期间有更新，请使用最新题库重新备份。")
+        }
+    }
+
+    private func finishBackup(_ staging: URL, to destination: URL, expected: Int) throws {
+        try verifyBackupRevision(expected)
+        guard !fm.fileExists(atPath: destination.path) else { throw StudyError.message("同名备份已存在，请选择其他名称。") }
+        try fm.moveItem(at: staging, to: destination)
+    }
+
+    private static func backupStaging(for destination: URL) -> URL {
+        destination.deletingLastPathComponent().appendingPathComponent(".study-" + UUID().uuidString)
+    }
+
+    private nonisolated static func writeBackup(_ data: StudyData, assets: URL, to staging: URL) throws {
+        let fm = FileManager.default
         let dir = staging.appendingPathComponent("Assets")
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         var hashes: [String:String] = [:]
-        for file in assets(data) {
-            guard Self.safeComponent(file) else { throw StudyError.message("附件名无效") }
+        for file in Self.assets(data) {
+            guard StudyAssets.safeComponent(file) else { throw StudyError.message("附件名无效") }
             let dest = dir.appendingPathComponent(file)
-            try fm.copyItem(at: fileURL(file).resolvingSymlinksInPath(), to: dest)
-            let hash = try digest(dest)
+            try fm.copyItem(at: assets.appendingPathComponent(file).resolvingSymlinksInPath(), to: dest)
+            let hash = try StudyAssets.digest(dest)
             guard file.components(separatedBy: ".").first == hash else {
                 throw StudyError.message("附件校验失败，请重新导入原文件或从正常备份恢复。")
             }
             hashes[file] = hash
         }
         try JSONEncoder().encode(Archive(data:data, hashes:hashes)).write(to: staging.appendingPathComponent("manifest.json"), options:.atomic)
-        try verifyRevision()
-        try fm.moveItem(at: staging, to: destination)
     }
 
     func restore(from source: URL) throws {
         let archive = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: source.appendingPathComponent("manifest.json")))
-        guard archive.version == 1, Set(archive.hashes.keys) == assets(archive.data) else { throw StudyError.message("备份版本或附件清单不一致。") }
+        guard archive.version == 1, Set(archive.hashes.keys) == Self.assets(archive.data) else { throw StudyError.message("备份版本或附件清单不一致。") }
         let staging = root.appendingPathComponent(".restore-" + UUID().uuidString)
         try fm.createDirectory(at:staging, withIntermediateDirectories:false)
         var keepStaging = false
@@ -307,7 +460,7 @@ private final class StudyDatabase {
         try fm.createDirectory(at:undo, withIntermediateDirectories:false)
         var repairs: [String] = []
         for (key, hash) in archive.hashes {
-            guard Self.safeComponent(key) else { throw StudyError.message("备份附件名无效。") }
+            guard StudyAssets.safeComponent(key) else { throw StudyError.message("备份附件名无效。") }
             let sourceFile = source.appendingPathComponent("Assets").appendingPathComponent(key)
             let info = try sourceFile.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])
             guard info.isRegularFile == true, info.isSymbolicLink != true,
@@ -316,31 +469,28 @@ private final class StudyDatabase {
             }
             let copy = staging.appendingPathComponent(key)
             try fm.copyItem(at:sourceFile, to:copy)
-            guard try digest(copy) == hash else { throw StudyError.message("备份附件与清单不符。") }
-            if !hasIndependentAsset(fileURL(key), digest: hash) { repairs.append(key) }
+            guard try StudyAssets.digest(copy) == hash else { throw StudyError.message("备份附件与清单不符。") }
+            if !StudyAssets.hasIndependentAsset(fileURL(key), digest: hash) { repairs.append(key) }
         }
         var installed: [String] = []
-        do {
-            try persist(archive.data) {
-                for key in repairs {
-                    let target = fileURL(key)
-                    if fm.fileExists(atPath:target.path) {
-                        try fm.copyItem(at:target,to:undo.appendingPathComponent(key))
-                    }
-                    try install(staging.appendingPathComponent(key), at:target)
-                    installed.append(key)
+        try persist(archive.data) {
+            for key in repairs {
+                let target = fileURL(key)
+                if fm.fileExists(atPath:target.path) {
+                    try fm.copyItem(at:target,to:undo.appendingPathComponent(key))
                 }
+                try StudyAssets.rename(staging.appendingPathComponent(key), to:target)
+                installed.append(key)
             }
-        } catch {
+        } rollbackAssets: {
             for key in installed.reversed() {
                 let saved = undo.appendingPathComponent(key)
                 do {
-                    if fm.fileExists(atPath:saved.path) { try install(saved,at:fileURL(key)) }
+                    if fm.fileExists(atPath:saved.path) { try StudyAssets.rename(saved, to:fileURL(key)) }
                     else { try fm.removeItem(at:fileURL(key)) }
                 } catch { keepStaging = true }
             }
             if keepStaging { throw StudyError.message("恢复未完成，附件回滚失败。恢复副本保存在 " + staging.path) }
-            throw error
         }
     }
 }

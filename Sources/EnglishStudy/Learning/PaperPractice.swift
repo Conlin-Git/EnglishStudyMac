@@ -33,7 +33,8 @@ extension PracticeSheet {
   }
 
   func remaining(in data: StudyData, now: Date = Date()) -> [PlannedExercise] {
-    entries.compactMap { e in
+    guard pendingPrint != true else { return [] }
+    return entries.compactMap { e in
       guard
         !data.attempts.contains(where: {
           $0.questionID == e.questionID && $0.parentID == e.parentID

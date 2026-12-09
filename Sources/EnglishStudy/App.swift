@@ -128,6 +128,7 @@ struct ShellView: View {
   @State private var shortPractice: ShortPractice?
   @State private var focusExamID: UUID?
   @State private var restoreURL: URL?
+  @State private var backingUp = false
 
   var body: some View {
     HStack(spacing: 0) {
@@ -147,7 +148,7 @@ struct ShellView: View {
           host.demo ? "演示题库" : "我的本地题库", icon: "externaldrive",
           actions: [
             StudyMenuAction(host.demo ? "返回我的题库" : "打开独立演示题库") { host.open(!host.demo) },
-            StudyMenuAction("备份当前题库…") { saveBackup() },
+            StudyMenuAction(backingUp ? "正在备份题库…" : "备份当前题库…") { saveBackup() },
             StudyMenuAction("恢复题库备份…") { pickRestore() },
           ])
       }.padding(12).frame(width: 182).background(StudyUI.background)
@@ -264,6 +265,7 @@ struct ShellView: View {
     }
   }
   private func saveBackup() {
+    guard !backingUp else { return }
     let panel = NSSavePanel()
     panel.nameFieldStringValue =
       "拾题备份-"
@@ -271,10 +273,14 @@ struct ShellView: View {
       .replacingOccurrences(of: "/", with: "-")
     panel.prompt = "保存备份"
     guard panel.runModal() == .OK, let url = panel.url else { return }
-    do {
-      try store.backup(to: url)
-      NSWorkspace.shared.activateFileViewerSelecting([url])
-    } catch { store.notice = error.localizedDescription }
+    backingUp = true
+    Task { [store] in
+      defer { backingUp = false }
+      do {
+        try await store.backupInBackground(to: url)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+      } catch { store.notice = error.localizedDescription }
+    }
   }
   private func pickRestore() {
     let panel = NSOpenPanel()
