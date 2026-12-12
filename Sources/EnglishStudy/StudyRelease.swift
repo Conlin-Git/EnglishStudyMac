@@ -82,6 +82,7 @@ struct StudyRelease: Decodable {
     let (file, response) = try await URLSession.shared.download(from: asset.url)
     defer { try? FileManager.default.removeItem(at: file) }
     guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw UpdateIssue("下载失败，请稍后重试。") }
+    try await UpdateSignature.verify(file, from: asset.url)
     return try verifyAndUnpack(file, hash: asset.hash, in: folder, bundleID: bundleID)
   }
 
@@ -97,6 +98,7 @@ struct StudyRelease: Decodable {
           let binary = bundle.executableURL, FileManager.default.isExecutableFile(atPath: binary.path)
     else { throw UpdateIssue("安装包里的应用标识或版本与本次发布不符。") }
     try Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+    try UpdateSignature.verifyIdentity(of: app)
     return app
   }
 
